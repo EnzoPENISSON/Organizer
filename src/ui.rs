@@ -77,6 +77,11 @@ const REPARK_FAST_MS: u32 = 15;
 const REPARK_FAST_FOR_MS: u128 = 150;
 const REPARK_EVERY_MS: u32 = 50;
 const REPARK_FOR_MS: u128 = 3000;
+/// A display change (a game switching resolution, a monitor plugged in) is only acted on
+/// once the screen has kept the same size for this long with no fullscreen app in front.
+/// Acting at once would squeeze every box onto a game's smaller screen and save that.
+const DISPLAY_TIMER: usize = 6;
+const DISPLAY_SETTLE_MS: u32 = 2000;
 const FADE_TIMER: usize = 3;
 const FADE_MS: f32 = 200.0;
 /// About 60 frames a second, only while a fade runs.
@@ -194,6 +199,12 @@ struct App {
     last_icon_count: usize,
     /// Watching rolled-up boxes' icons after a drag started or ended. See `repark`.
     repark: Option<Repark>,
+    /// The screen as last seen after a display change still waiting to settle. While set,
+    /// nothing is moved or read. See `display_settle`.
+    display_pending: Option<RECT>,
+    /// Explorer may still be filling the desktop when Organizer starts with Windows. The
+    /// icons are put in their boxes again once the list has settled.
+    place_when_settled: bool,
 }
 
 /// What is on screen of a box: its shown part, at the height a roll has reached so far.
@@ -316,6 +327,7 @@ pub fn run(start_with_new_box: bool) {
         });
         add_tray_icon();
         register_desktop_menu();
+        migrate_autostart();
         connect();
         if start_with_new_box {
             new_box();
@@ -496,8 +508,101 @@ fn remove_tray_icon() {
     }
 }
 
-pub(crate) fn autostart_enabled() -> bool {
+/// The logon task that starts Organizer. See `set_autostart`.
+const TASK_NAME: &str = "Organizer";
+
+fn run_value_exists() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+/// Runs schtasks.exe without a console window, returning whether it succeeded.
+fn schtasks(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub(crate) fn autostart_enabled() -> bool {
+    run_value_exists() || schtasks(&["/Query", "/TN", TASK_NAME])
+}
+
+/// The task: at this user's logon, right away and at normal priority, with no time limit.
+fn task_xml() -> String {
+    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => String::new(),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Organizer when you sign in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{}</Command></Exec></Actions>
+</Task>
+"#,
+        escape(&exe.display().to_string()),
+        user = escape(&user),
+    )
+}
+
+/// Registers the logon task, replacing any older one. schtasks reads the file as UTF-16.
+fn create_task() -> bool {
+    let path = std::env::temp_dir().join("organizer-task.xml");
+    let bytes: Vec<u8> = [0xFEFFu16].into_iter().chain(task_xml().encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    if std::fs::write(&path, bytes).is_err() {
+        return false;
+    }
+    let ok = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &path.to_string_lossy(), "/F"]);
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+/// Moves a "Start with Windows" left in the Run key (by older versions or the installer)
+/// to the logon task. Runs on its own thread
+/// so startup never waits for schtasks.
+fn migrate_autostart() {
+    if !run_value_exists() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("autostart".into()).spawn(|| {
+        if create_task() {
+            delete_run_value();
+        } else {
+            store::log("could not create the logon task, keeping the Run key");
+        }
+    });
+}
+
+fn delete_run_value() {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_ok() {
+            let _ = RegDeleteValueW(key, RUN_VALUE);
+            let _ = RegCloseKey(key);
+        }
+    }
 }
 
 pub(crate) fn locked() -> bool {
@@ -541,19 +646,29 @@ pub(crate) fn refresh_desktop() {
     }
 }
 
+/// Starting with Windows uses a logon task rather than the Run key: Windows holds Run-key
+/// apps back for several seconds after sign-in and then starts them one after another,
+/// while a logon task starts as soon as the user signs in. The Run key is only a fallback
+/// for when the task cannot be created.
 pub(crate) fn set_autostart(enable: bool) {
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {
-            store::log("could not open the Run key");
+    if enable {
+        if create_task() {
+            delete_run_value();
             return;
         }
-        if enable {
+        store::log("could not create the logon task, using the Run key");
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {
+                store::log("could not open the Run key");
+                return;
+            }
             let _ = RegSetValueExW(key, RUN_VALUE, None, REG_SZ, Some(&reg_sz(&exe_command(""))));
-        } else {
-            let _ = RegDeleteValueW(key, RUN_VALUE);
+            let _ = RegCloseKey(key);
         }
-        let _ = RegCloseKey(key);
+    } else {
+        delete_run_value();
+        let _ = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
     }
 }
 
@@ -723,6 +838,7 @@ fn connect() -> bool {
         a.metrics = metrics;
         // The windows are new and `place_all` below puts every icon where it ends up.
         a.rolling.clear();
+        a.place_when_settled = true;
     });
     for id in box_ids() {
         create_box_windows(id);
@@ -808,7 +924,11 @@ fn poll() {
     sync_freeze_target();
     // Stay out of the way mid-gesture: a half-finished drag is not a final position.
     // Mid-roll, an open box has some icons still parked, which would read as dragged out.
-    let busy = with_app(|a| a.polling || a.drag.is_some() || a.rename.is_some() || !a.rolling.is_empty());
+    // While a display change settles, Explorer may have pulled icons onto a smaller screen:
+    // they would read as dragged out of their boxes.
+    let busy = with_app(|a| {
+        a.polling || a.drag.is_some() || a.rename.is_some() || !a.rolling.is_empty() || a.display_pending.is_some()
+    });
     if busy || game_is_running() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
         return;
     }
@@ -836,6 +956,81 @@ fn game_is_running() -> bool {
         unsafe { SHQueryUserNotificationState() },
         Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE)
     )
+}
+
+/// True while the foreground window covers its whole monitor, like a game or a fullscreen
+/// video. Catches what `game_is_running` can miss, such as a game that has not drawn yet.
+fn fullscreen_in_front() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || watch::is_desktop(fg) {
+            return false;
+        }
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(fg, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "Shell_TrayWnd" {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return false;
+        }
+        let m = info.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+/// The bounds of all screens together.
+fn virtual_screen() -> RECT {
+    unsafe {
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+    }
+}
+
+/// A display change: wait for it to settle before touching anything. See `DISPLAY_TIMER`.
+fn on_display_change() {
+    let host = with_app(|a| {
+        a.display_pending = Some(virtual_screen());
+        a.host
+    });
+    // Restarts the wait if one is already running.
+    unsafe { SetTimer(Some(host), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None) };
+}
+
+/// Lays the boxes out again once the screen has kept its size through a whole wait and no
+/// fullscreen app is in front. A game that changed the resolution keeps this waiting until
+/// it closes or is left, by which time the screen is usually back to its normal size and
+/// nothing has to move at all.
+fn display_settle() {
+    let now = virtual_screen();
+    let waiting = game_is_running() || fullscreen_in_front();
+    let settled = with_app(|a| {
+        let same = a.display_pending == Some(now);
+        a.display_pending = Some(now);
+        same && !waiting
+    });
+    if !settled {
+        return; // the timer repeats
+    }
+    let host = with_app(|a| {
+        a.display_pending = None;
+        a.host
+    });
+    unsafe {
+        let _ = KillTimer(Some(host), DISPLAY_TIMER);
+    }
+    // The scale may have changed along with the resolution.
+    if let Some(d) = with_app(|a| a.desktop.clone()) {
+        if let Ok(m) = read_metrics(&d) {
+            with_app(|a| a.metrics = Some(m));
+        }
+    }
+    place_all();
 }
 
 fn desktop_is_active() -> bool {
@@ -910,7 +1105,7 @@ fn poll_inner() {
     }
     reload_theme_if_changed(&d);
     // A pending reload is watched every second until it is done.
-    if !icons_need_checking() && with_app(|a| a.reload.is_none()) {
+    if !icons_need_checking() && with_app(|a| a.reload.is_none() && !a.place_when_settled) {
         return;
     }
     let result = (|| {
@@ -932,6 +1127,16 @@ fn poll_inner() {
     let settled = with_app(|a| std::mem::replace(&mut a.last_icon_count, icons.len()) == icons.len());
     let settled = settled && !icons.is_empty();
     let view = d.hwnd();
+
+    // Just connected, maybe before Explorer had loaded every icon: once the list has
+    // settled, late icons go into their boxes instead of reading as dragged out.
+    if with_app(|a| a.place_when_settled && a.reload.is_none()) {
+        if settled {
+            with_app(|a| a.place_when_settled = false);
+            place_all();
+        }
+        return;
+    }
 
     // After a reload Organizer started, or one that reset the layout on its own, nothing
     // the user did is in these positions: put the recorded layout back instead of reading
@@ -1896,7 +2101,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_NEW_BOX => new_box(),
         WM_TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => show_tray_menu(),
         WM_TRAY if lp.0 as u32 == NIN_BALLOONUSERCLICK => install_update(),
-        WM_DISPLAYCHANGE => place_all(),
+        WM_TIMER if wp.0 == DISPLAY_TIMER => display_settle(),
+        WM_DISPLAYCHANGE => on_display_change(),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

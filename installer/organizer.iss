@@ -69,6 +69,8 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{app}\{#AppExe}"; Parameters: "exit"; Flags: runhidden waituntilterminated; RunOnceId: "StopOrganizer"
+; "Start with Windows" is a logon task (the app moves the Run value above into it).
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN Organizer /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveLogonTask"
 
 ; Boxes, theme.css and the log in %APPDATA%\Organizer are kept, so a reinstall picks them up.
 
