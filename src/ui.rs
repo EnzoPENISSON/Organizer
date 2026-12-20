@@ -69,6 +69,9 @@ const WM_DESKTOP_DOUBLE_CLICK: u32 = WM_APP + 7;
 const WM_DESKTOP_RELEASE: u32 = WM_APP + 8;
 /// Posted by `watch` when a drag starts on the desktop.
 const WM_DESKTOP_DRAG: u32 = WM_APP + 9;
+/// Sent by `watch` to put the veil up (wparam 1), posted to take it down (wparam 0).
+const WM_VEIL: u32 = WM_APP + 10;
+const VEIL_CLASS: PCWSTR = w!("OrganizerVeil");
 /// After a drag starts or ends, rolled-up boxes' icons are checked quickly while the icons
 /// are frozen (see `watch::freeze`), then less often for a while, since Explorer may move
 /// them again a moment later.
@@ -77,6 +80,9 @@ const REPARK_FAST_MS: u32 = 15;
 const REPARK_FAST_FOR_MS: u128 = 150;
 const REPARK_EVERY_MS: u32 = 50;
 const REPARK_FOR_MS: u128 = 3000;
+/// Explorer often pulls the icons back a second time a few milliseconds after the first,
+/// so after parking them the freeze holds until they have stayed parked this long.
+const REPARK_SETTLE_MS: u128 = 200;
 /// A display change (a game switching resolution, a monitor plugged in) is only acted on
 /// once the screen has kept the same size for this long with no fullscreen app in front.
 /// Acting at once would squeeze every box onto a game's smaller screen and save that.
@@ -144,6 +150,8 @@ struct Repark {
     fast: bool,
     /// Icons Explorer pulled back have been parked again since this started.
     fixed: bool,
+    /// When they were last parked again. See `REPARK_SETTLE_MS`.
+    last_fix: Option<std::time::Instant>,
     /// For the log: "drag start" or "drop".
     moment: &'static str,
 }
@@ -205,6 +213,9 @@ struct App {
     /// Explorer may still be filling the desktop when Organizer starts with Windows. The
     /// icons are put in their boxes again once the list has settled.
     place_when_settled: bool,
+    /// Covers the screen's right edge with a picture of itself while Explorer may pull the
+    /// icons of rolled-up boxes there. See `show_veil`.
+    veil: Option<HWND>,
 }
 
 /// What is on screen of a box: its shown part, at the height a roll has reached so far.
@@ -292,10 +303,11 @@ pub fn run(start_with_new_box: bool) {
         }
 
         let instance: HINSTANCE = GetModuleHandleW(None).expect("module handle").into();
-        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES); 3] = [
+        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES); 4] = [
             (FRAME_CLASS, Some(frame_proc), CS_DBLCLKS),
             (TINT_CLASS, Some(tint_proc), WNDCLASS_STYLES(0)),
             (HOST_CLASS, Some(host_proc), WNDCLASS_STYLES(0)),
+            (VEIL_CLASS, Some(tint_proc), WNDCLASS_STYLES(0)),
         ];
         for (name, proc, style) in classes {
             RegisterClassW(&WNDCLASSW {
@@ -337,7 +349,7 @@ pub fn run(start_with_new_box: bool) {
         if update::is_release_build() {
             SetTimer(Some(host), UPDATE_TIMER, UPDATE_FIRST_MS, None);
         }
-        watch::start(host, WM_DESKTOP_DOUBLE_CLICK, WM_DESKTOP_RELEASE, WM_DESKTOP_DRAG);
+        watch::start(host, WM_DESKTOP_DOUBLE_CLICK, WM_DESKTOP_RELEASE, WM_DESKTOP_DRAG, WM_VEIL);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -866,6 +878,9 @@ fn connect() -> bool {
     for id in box_ids() {
         create_box_windows(id);
     }
+    if let Some(view) = with_app(|a| a.desktop.as_ref().map(Desktop::hwnd)) {
+        ensure_veil(view);
+    }
     place_all();
     trim_memory();
     true
@@ -1334,7 +1349,7 @@ fn start_reparking(moment: &'static str) {
     let host = with_app(|a| {
         let any = a.state.boxes.iter().any(|b| b.collapsed);
         if any {
-            a.repark = Some(Repark { start: std::time::Instant::now(), fast: true, fixed: false, moment });
+            a.repark = Some(Repark { start: std::time::Instant::now(), fast: true, fixed: false, last_fix: None, moment });
         }
         any.then_some(a.host)
     });
@@ -1352,9 +1367,14 @@ fn repark() {
     let info = with_app(|a| {
         let r = a.repark.as_mut()?;
         let elapsed = r.start.elapsed().as_millis();
-        let slow_down = r.fast && elapsed > REPARK_FAST_FOR_MS;
+        // Quick checks for as long as the icons are frozen, so the freeze ends promptly.
+        let slow_down = r.fast && elapsed > REPARK_FAST_FOR_MS && !watch::is_frozen();
         r.fast &= !slow_down;
-        let state = (elapsed, r.fixed, r.moment, slow_down, elapsed > REPARK_FOR_MS);
+        // A drag keeps this going until it ends, however long it takes: the drop starts
+        // the next round.
+        let over = elapsed > REPARK_FOR_MS && !watch::is_dragging();
+        let settled = r.last_fix.is_none_or(|t| t.elapsed().as_millis() >= REPARK_SETTLE_MS);
+        let state = (elapsed, r.fixed && settled, r.moment, slow_down, over);
         if state.4 {
             a.repark = None;
         }
@@ -1363,7 +1383,7 @@ fn repark() {
         Some((state, a.desktop.clone().filter(|_| !quiet), a.metrics, a.host))
     });
     let host = with_app(|a| a.host);
-    let Some(((elapsed, fixed, moment, slow_down, done), desktop, metrics, _)) = info else {
+    let Some(((elapsed, fixed_and_settled, moment, slow_down, done), desktop, metrics, _)) = info else {
         unsafe {
             let _ = KillTimer(Some(host), REPARK_TIMER);
         }
@@ -1390,24 +1410,34 @@ fn repark() {
     };
     let moves = with_app(|a| model::strays(&a.state.boxes, &icons, &m));
     if moves.is_empty() {
-        // Parked again, or Explorer has had its moment and left them alone.
-        if fixed || elapsed >= REPARK_FAST_FOR_MS {
+        // Parked again and left alone for a moment, or Explorer has had its moment and not
+        // touched them. Mid-drag the icons stay frozen: Explorer can pull them back again
+        // at any moment until the drop.
+        let fixed = with_app(|a| a.repark.as_ref().is_some_and(|r| r.fixed));
+        let calm = if fixed { fixed_and_settled } else { elapsed >= REPARK_FAST_FOR_MS };
+        if calm && !watch::is_dragging() {
             watch::unfreeze();
         }
         return;
     }
-    if !fixed {
-        let frozen = if watch::is_frozen() { "while frozen" } else { "NOT frozen, so it showed" };
-        store::log(&format!(
-            "parking {} icons again {elapsed} ms after a {moment}, {frozen}",
-            moves.len()
-        ));
+    let frozen = watch::is_frozen();
+    let first = with_app(|a| {
+        let r = a.repark.as_mut()?;
+        let first = !r.fixed;
+        r.fixed = true;
+        r.last_fix = Some(std::time::Instant::now());
+        Some(first)
+    })
+    .unwrap_or(true);
+    if first || !frozen {
+        let shown = match (frozen, watch::freeze_was_late()) {
+            (true, false) => "while frozen",
+            (true, true) => "veil came up too late, so it may have showed",
+            (false, _) => "NOT frozen, so it showed",
+        };
+        let again = if first { "" } else { " (once more)" };
+        store::log(&format!("parking {} icons again{again} {elapsed} ms after a {moment}, {shown}", moves.len()));
     }
-    with_app(|a| {
-        if let Some(r) = a.repark.as_mut() {
-            r.fixed = true;
-        }
-    });
     if let Err(e) = d.follow(&moves) {
         store::log(&format!("could not park icons: {e}"));
         watch::unfreeze();
@@ -2094,6 +2124,129 @@ unsafe extern "system" fn tint_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+// ---- The veil ----
+//
+// Explorer pulls the icons of rolled-up boxes, parked just past the right edge of the
+// rightmost screen, back into the last column of that screen when a drag starts or ends.
+// Organizer parks them again within milliseconds, but Windows may draw them in between:
+// WM_SETREDRAW, which `watch::freeze` sends, does not stop the desktop drawing on every
+// Windows. So for those moments the edge is covered by a picture of itself, taken just
+// before Explorer moves anything. It looks exactly like what is there, lets the mouse
+// through, and sits below every other app and below the dragged icon's image.
+
+/// Where Explorer puts pulled-back icons: the right-hand columns of the rightmost screen's
+/// work area, in screen coordinates. One column more than they need, to be safe.
+fn veil_rect(m: &Metrics, parked: usize) -> RECT {
+    unsafe extern "system" fn rightmost(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::core::BOOL {
+        let best = unsafe { &mut *(data.0 as *mut Option<RECT>) };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() && best.is_none_or(|b| info.rcWork.right > b.right) {
+            *best = Some(info.rcWork);
+        }
+        true.into()
+    }
+    let mut best: Option<RECT> = None;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(rightmost), LPARAM(&mut best as *mut _ as isize));
+    }
+    let work = best.unwrap_or_default();
+    let rows = ((work.bottom - work.top) / m.cell_h.max(1)).max(1) as usize;
+    let columns = parked.div_ceil(rows) as i32 + 1;
+    RECT { left: (work.right - columns * m.cell_w).max(work.left), ..work }
+}
+
+/// Puts the veil up from a picture of the screen taken now. Does nothing if it is already
+/// up (its picture is still right) or no box is rolled up. Runs inside a message `watch`
+/// sends, which holds up the mouse, so it is kept short.
+fn show_veil() {
+    let Some((view, m, parked)) = with_app(|a| {
+        let parked: usize = a.state.boxes.iter().filter(|b| b.collapsed).map(|b| b.members.len()).sum();
+        let view = a.desktop.as_ref()?.hwnd();
+        (parked > 0 && !a.fade.hidden).then_some((view, a.metrics?, parked))
+    }) else {
+        return;
+    };
+    unsafe {
+        let Some(veil) = ensure_veil(view) else { return };
+        if IsWindowVisible(veil).as_bool() {
+            return;
+        }
+        let r = veil_rect(&m, parked);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let shown = with_bitmap(w, h, |dc, px| {
+            let screen = GetDC(None);
+            let copied = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
+            ReleaseDC(None, screen);
+            if !copied {
+                return false;
+            }
+            for p in px.iter_mut() {
+                *p |= 0xFF00_0000; // opaque
+            }
+            let size = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+            let origin = POINT { x: r.left, y: r.top };
+            UpdateLayeredWindow(veil, None, Some(&origin), Some(&size), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok()
+        });
+        if shown == Some(true) {
+            // Right above the desktop's own window, so below every app. Explorer reorders
+            // the windows inside the desktop during a drop, which put the icons over a veil
+            // that was one of them; it cannot put them over another top-level window.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let desktop = GetAncestor(view, GA_ROOT);
+            let above = GetWindow(desktop, GW_HWNDPREV).ok();
+            match above {
+                Some(a) if a == veil => {
+                    let _ = SetWindowPos(veil, None, 0, 0, 0, 0, flags | SWP_NOZORDER);
+                }
+                // Inserted after `a` means right below it, so between it and the desktop.
+                Some(a) => {
+                    let _ = SetWindowPos(veil, Some(a), 0, 0, 0, 0, flags);
+                }
+                None => {
+                    let _ = SetWindowPos(veil, Some(HWND_TOP), 0, 0, 0, 0, flags);
+                }
+            }
+        }
+    }
+}
+
+/// The veil window, made if missing. Made ahead of time, when Organizer connects to the
+/// desktop, so a drop never waits for it. A top-level window of its own, not a child of
+/// the desktop: see `show_veil`.
+fn ensure_veil(_view: HWND) -> Option<HWND> {
+    let veil = with_app(|a| a.veil);
+    unsafe {
+        if let Some(v) = veil.filter(|&v| IsWindow(Some(v)).as_bool()) {
+            return Some(v);
+        }
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let v = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            VEIL_CLASS,
+            w!(""),
+            WS_POPUP,
+            0, 0, 0, 0,
+            None, None, Some(instance), None,
+        )
+        .map_err(|e| store::log(&format!("could not make the veil: {e}")))
+        .ok()?;
+        with_app(|a| a.veil = Some(v));
+        Some(v)
+    }
+}
+
+fn hide_veil() {
+    if let Some(veil) = with_app(|a| a.veil) {
+        unsafe {
+            let _ = ShowWindow(veil, SW_HIDE);
+        }
+    }
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     thread_local! {
         static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -2114,8 +2267,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp.0 == FADE_TIMER => fade_step(),
         WM_TIMER if wp.0 == ROLL_TIMER => roll_step(),
         WM_TIMER if wp.0 == REPARK_TIMER => repark(),
-        WM_DESKTOP_RELEASE => start_reparking(if wp.0 != 0 { "drop" } else { "click" }),
+        WM_DESKTOP_RELEASE => {
+            // The drag ends here, not on the hook thread: see `watch::is_dragging`.
+            watch::end_drag();
+            start_reparking(if wp.0 != 0 { "drop" } else { "click" });
+        }
         WM_DESKTOP_DRAG => start_reparking("drag start"),
+        // Taken down only once nothing holds the icons frozen any more.
+        WM_VEIL if wp.0 != 0 => show_veil(),
+        WM_VEIL if !watch::is_frozen() => hide_veil(),
+        WM_VEIL => {}
         WM_DESKTOP_DOUBLE_CLICK => on_desktop_double_click(lp),
         WM_UPDATE => on_update_checked(wp.0 != 0, unsafe { update::take(lp) }),
         WM_UPDATE_DOWNLOADED => on_update_downloaded(unsafe { update::take(lp) }),
