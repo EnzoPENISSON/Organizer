@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 
-/// Graphite, used when `theme.css` does not set `--accent`.
-pub const DEFAULT_ACCENT: u32 = 0x3B4252;
+/// Periwinkle, the default theme's `--accent`, used when `theme.css` does not set one.
+pub const DEFAULT_ACCENT: u32 = 0x7C9CFF;
 
-pub const DEFAULT_CSS: &str = r#"/* Organizer theme — "Frosted Glass". Save this file and your boxes update within a second.
+pub const DEFAULT_CSS: &str = r#"/* Organizer theme — "Fluent Glass". Save this file and your boxes update within a second.
 
    This is a focused subset of CSS, not a browser. Selectors: :root, .box, .title
    var(--accent) is the box color, set with --accent in :root below.
@@ -22,33 +22,35 @@ pub const DEFAULT_CSS: &str = r#"/* Organizer theme — "Frosted Glass". Save th
    Fills:   a color, or linear-gradient(135deg, COLOR, COLOR, ...)
    Glow:    box-shadow: 0 0 BLUR COLOR (or none)
 
-   Previous theme saved as theme.backup.css.
    Delete this file to get the default theme back. */
 
 :root {
-  /* Shared palette — tweak these to restyle every box at once. */
-  --accent:   #3B4252;                  /* box color (graphite)   */
-  --ink:      rgba(12, 14, 22, 0.55);   /* dark glass base        */
-  --ink-deep: rgba(12, 14, 22, 0.82);   /* title bar base         */
-  --frost:    rgba(255, 255, 255, 0.06);/* light sheen            */
-  --edge:     rgba(255, 255, 255, 0.28);/* light rim for borders  */
-  --text:     #f2f4f8;
+  /* Change --accent to recolor everything. Try #4FD1C5 (teal), #F6AD55 (amber),
+     #F687B3 (pink), #68D391 (green) or #3B4252 (graphite). */
+  --accent: #7C9CFF;                      /* soft periwinkle         */
+
+  --glass:      rgba(16, 18, 26, 0.34);   /* body, bottom            */
+  --glass-top:  rgba(30, 33, 44, 0.26);   /* body, top: a bit lighter */
+  --bar:        rgba(16, 18, 26, 0.86);   /* title bar base          */
+  --bar-end:    rgba(16, 18, 26, 0.62);
+  --rim:        rgba(255, 255, 255, 0.16);/* neutral edge highlight  */
+  --text:       #F4F6FB;
 }
 
 .box {
-  /* Translucent frosted panel: a soft sheen at the top fading into a
-     faint accent tint, so icons stay readable on any wallpaper. */
+  /* Dark, even glass: icon labels stay readable on any wallpaper, with
+     just a breath of accent so each box still feels colored. */
   background: linear-gradient(180deg,
-    var(--frost),
-    color-mix(in srgb, var(--accent) 14%, transparent),
-    color-mix(in srgb, var(--accent) 8%, rgba(12, 14, 22, 0.18)));
+    color-mix(in srgb, var(--accent) 10%, var(--glass-top)),
+    var(--glass),
+    color-mix(in srgb, var(--accent) 6%, var(--glass)));
 
-  /* Accent lifted toward white so the rim reads even with dark accents. */
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--edge));
-  border-radius: 14px;
+  /* Thin rim, mostly neutral so it doesn't shout. */
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--rim));
+  border-radius: 12px;
 
-  /* Soft, wide halo instead of a hard neon glow. */
-  box-shadow: 0 0 22px color-mix(in srgb, var(--accent) 28%, transparent);
+  /* Faint, wide glow that lifts the box off the wallpaper. */
+  box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 22%, transparent);
   padding: 6px;
 }
 
@@ -56,19 +58,19 @@ pub const DEFAULT_CSS: &str = r#"/* Organizer theme — "Frosted Glass". Save th
   height: 30px;
   padding: 0 14px;
 
-  /* Accent fades out to the right, sitting on deep glass. */
+  /* Accent on the left, melting into the glass on the right. */
   background: linear-gradient(90deg,
-    color-mix(in srgb, var(--accent) 70%, var(--ink-deep)),
-    color-mix(in srgb, var(--accent) 25%, var(--ink-deep)),
-    var(--ink));
+    color-mix(in srgb, var(--accent) 42%, var(--bar)),
+    color-mix(in srgb, var(--accent) 14%, var(--bar)),
+    var(--bar-end));
 
   color: var(--text);
-  font-family: "Segoe UI Variable Display";  /* DIN-style, ships with Windows */
+  font-family: "Segoe UI Variable Display";  /* the Windows 11 UI font */
   font-size: 13px;
   font-weight: 600;
   text-align: left;
-  text-transform: uppercase;
-  letter-spacing: 1.6px;
+  text-transform: none;                       /* "Games", not "GAMES"  */
+  letter-spacing: 0.3px;
 }
 "#;
 
@@ -552,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn accent_defaults_to_graphite_and_is_set_from_root() {
+    fn accent_defaults_to_the_default_themes_and_is_set_from_root() {
         assert_eq!(Theme::default().accent, Rgba::from_rgb24(DEFAULT_ACCENT));
         let (t, w) = parse(":root { --cyan: #00e5ff; --accent: var(--cyan); } .box { border-color: var(--accent); }", Theme::default());
         assert!(w.is_empty(), "{w:?}");

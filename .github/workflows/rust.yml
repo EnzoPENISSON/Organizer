@@ -28,22 +28,30 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
-    # Tags look like v0.1.0-build.12: the Cargo.toml version and the run number, which
-    # build.rs also bakes into the exe so the in-app update check can compare them.
+    # Tags are v<Cargo.toml version>, e.g. v1.1.0. A release is published only for a version
+    # that has none yet: bump the version in Cargo.toml to publish a new one.
     - name: Version
       id: version
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
         echo "version=$version" >> "$GITHUB_OUTPUT"
-        echo "tag=v${version}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+        echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+        if gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Release v${version} already exists, so this push publishes nothing. Bump the version in Cargo.toml to release."
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Build installer
       shell: pwsh
       run: |
         $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
         if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-        & $iscc /DAppVersion=${{ steps.version.outputs.version }} /DAppBuild=$env:GITHUB_RUN_NUMBER installer\organizer.iss
+        & $iscc /DAppVersion=${{ steps.version.outputs.version }} installer\organizer.iss
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     - uses: actions/upload-artifact@v4
@@ -51,10 +59,11 @@ jobs:
         name: Organizer-Setup-${{ steps.version.outputs.tag }}
         path: target/installer/Organizer-Setup-${{ steps.version.outputs.tag }}.exe
 
-    # Every push to master publishes a release with the installer. Pull requests only build.
+    # A push to master with a new version publishes a release with the installer. Pull
+    # requests only build.
     # The installer's name must start with Organizer-Setup-: the in-app updater looks for it.
     - name: Create release
-      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.version.outputs.exists == 'false'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}

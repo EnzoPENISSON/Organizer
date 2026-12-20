@@ -7,11 +7,11 @@ fn main() {
     let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = std::env::var("OUT_DIR").unwrap();
 
-    // The release workflow tags releases v<version>-build.<run number>. Baking the run number
-    // in lets the update check compare the exe with the latest release.
-    println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
-    if let Ok(build) = std::env::var("GITHUB_RUN_NUMBER") {
-        println!("cargo:rustc-env=ORGANIZER_BUILD={build}");
+    // Builds made by the release workflow check for updates on their own; local builds
+    // only when asked. Releases are tagged v<Cargo.toml version>.
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
+    if std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true") {
+        println!("cargo:rustc-env=ORGANIZER_RELEASE=1");
     }
 
     // Embeds the manifest. It is required, not cosmetic: Windows only allows layered

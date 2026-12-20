@@ -1,6 +1,6 @@
 ; Inno Setup script for Organizer. Built by the release workflow:
-;   ISCC.exe /DAppVersion=0.1.0 /DAppBuild=12 installer\organizer.iss
-; Output: target\installer\Organizer-Setup-v<version>-build.<build>.exe, the name the
+;   ISCC.exe /DAppVersion=1.1.0 installer\organizer.iss
+; Output: target\installer\Organizer-Setup-v<version>.exe, the name the
 ; in-app updater looks for (src/update.rs).
 ;
 ; Installs for the current user only, so neither install nor update needs admin rights.
@@ -10,21 +10,18 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
-#ifndef AppBuild
-  #define AppBuild "0"
-#endif
 #define AppExe "organizer.exe"
 
 [Setup]
 ; Never change AppId: it is how updates find the existing installation.
 AppId={{05A01CED-374F-44F6-A197-71304AB4EB6E}
 AppName=Organizer
-AppVersion={#AppVersion}.{#AppBuild}
-AppVerName=Organizer {#AppVersion} (build {#AppBuild})
+AppVersion={#AppVersion}
+AppVerName=Organizer {#AppVersion}
 AppPublisher=Enzo PENISSON
 AppPublisherURL=https://github.com/EnzoPENISSON/Organizer
 AppUpdatesURL=https://github.com/EnzoPENISSON/Organizer/releases
-VersionInfoVersion={#AppVersion}.{#AppBuild}
+VersionInfoVersion={#AppVersion}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Organizer
 DisableProgramGroupPage=yes
@@ -40,7 +37,7 @@ WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\target\installer
-OutputBaseFilename=Organizer-Setup-v{#AppVersion}-build.{#AppBuild}
+OutputBaseFilename=Organizer-Setup-v{#AppVersion}
 LicenseFile=..\LICENSE
 
 [Tasks]

@@ -96,11 +96,11 @@ never breaks anything: the bad line is ignored and noted in `organizer.log`. Del
 get the default back.
 
 The box color is `--accent` in `:root`, used anywhere with `var(--accent)`. It defaults to
-graphite (`#3B4252`) and applies to every box.
+periwinkle (`#7C9CFF`) and applies to every box.
 
 ```css
 :root {
-  --accent: #3B4252;
+  --accent: #7C9CFF;
   --panel: rgba(10, 12, 20, 0.85);
 }
 

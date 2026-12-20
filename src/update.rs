@@ -32,32 +32,32 @@ const INSTALLER_PREFIX: &str = "Organizer-Setup-";
 const MAX_ANSWER: usize = 1 << 20;
 const MAX_INSTALLER: usize = 64 << 20;
 
-/// The CI run number (see build.rs and the release workflow). Absent in local builds.
-const BUILD: Option<&str> = option_env!("ORGANIZER_BUILD");
+/// Set by build.rs for builds made by the release workflow. Absent in local builds.
+const RELEASE: Option<&str> = option_env!("ORGANIZER_RELEASE");
 
-/// major, minor, patch, build. Compares in that order.
+/// major, minor, patch, build. Compares in that order. Releases are tagged `v<version>`, so
+/// their build is 0; it is only read from tags of older releases, `v1.0.0-build.12`.
 pub type Version = [u32; 4];
 
-/// The running exe's version, matching the release tags `v<version>-build.<run number>`.
+/// The running exe's version, matching the release tags `v<version>`.
 pub fn current() -> Version {
-    parse_tag(&format!("v{}-build.{}", env!("CARGO_PKG_VERSION"), BUILD.unwrap_or("0"))).unwrap_or_default()
+    parse_tag(concat!("v", env!("CARGO_PKG_VERSION"))).unwrap_or_default()
 }
 
-/// False for local builds: they have no build number to compare, so they do not check
-/// on their own (a manual check still works).
+/// False for local builds: they do not check on their own (a manual check still works).
 pub fn is_release_build() -> bool {
-    BUILD.is_some()
+    RELEASE.is_some()
 }
 
-/// Shown in the tray menu, e.g. "Organizer 0.1.0 (build 12)".
+/// Shown in the tray menu, e.g. "Organizer 1.1.0".
 pub fn label() -> String {
-    match BUILD {
-        Some(b) => format!("Organizer {} (build {b})", env!("CARGO_PKG_VERSION")),
+    match RELEASE {
+        Some(_) => format!("Organizer {}", env!("CARGO_PKG_VERSION")),
         None => format!("Organizer {} (local build)", env!("CARGO_PKG_VERSION")),
     }
 }
 
-/// Parses `v1.2.3-build.45` or `v1.2.3` (build 0).
+/// Parses `v1.2.3`, or `v1.2.3-build.45` as older releases were tagged.
 pub fn parse_tag(tag: &str) -> Option<Version> {
     let rest = tag.strip_prefix('v').unwrap_or(tag);
     let (version, build) = match rest.split_once("-build.") {
@@ -320,6 +320,13 @@ mod tests {
         assert!(parse_tag("v0.2.0-build.1") > parse_tag("v0.1.9-build.99"));
         assert!(parse_tag("v0.1.0-build.13") > parse_tag("v0.1.0-build.12"));
         assert!(parse_tag("v0.10.0") > parse_tag("v0.9.0"));
+    }
+
+    #[test]
+    fn plain_tags_are_newer_than_the_old_build_tags_before_them() {
+        // Installs of v1.0.0-build.N must be offered v1.1.0.
+        assert!(parse_tag("v1.1.0") > parse_tag("v1.0.0-build.13"));
+        assert_eq!(current(), parse_tag(concat!("v", env!("CARGO_PKG_VERSION"))).unwrap());
     }
 
     const PAGE: &str = "https://github.com/EnzoPENISSON/Organizer/releases/tag/v0.1.0-build.13";
