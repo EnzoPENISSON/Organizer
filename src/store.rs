@@ -117,6 +117,20 @@ pub fn delete_snapshot() {
     let _ = fs::remove_file(dir().join("original-layout.json"));
 }
 
+/// Remembers the release an installer was just started for, so the next start can tell
+/// whether the update went through. See `take_pending_update`.
+pub fn save_pending_update(tag: &str) -> std::io::Result<()> {
+    write_atomic("update-pending.txt", tag)
+}
+
+/// The release an update was started for, if any, forgotten once read.
+pub fn take_pending_update() -> Option<String> {
+    let path = dir().join("update-pending.txt");
+    let tag = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(tag.trim().to_string()).filter(|t| !t.is_empty())
+}
+
 pub fn log(message: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir().join("organizer.log")) {
         let _ = writeln!(f, "{message}");

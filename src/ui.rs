@@ -326,6 +326,7 @@ pub fn run(start_with_new_box: bool) {
             a.tray_icon = icon;
         });
         add_tray_icon();
+        report_finished_update();
         register_desktop_menu();
         migrate_autostart();
         connect();
@@ -481,6 +482,11 @@ fn open_update_page(release: &update::Release) {
 /// progress but asks nothing, and it restarts Organizer when done (see installer/organizer.iss).
 fn on_update_downloaded(result: Result<std::path::PathBuf, String>) {
     with_app(|a| a.downloading_update = false);
+    if let Some(release) = with_app(|a| a.update.clone()) {
+        if let Err(e) = store::save_pending_update(&release.tag) {
+            store::log(&format!("could not note the pending update: {e}"));
+        }
+    }
     let started = result.and_then(|path| unsafe {
         let args = w!("/SILENT /SUPPRESSMSGBOXES /NORESTART");
         let run = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), args, None, SW_SHOWNORMAL);
@@ -490,9 +496,26 @@ fn on_update_downloaded(result: Result<std::path::PathBuf, String>) {
     match started {
         Ok(()) => unsafe { PostQuitMessage(0) },
         Err(e) => {
+            let _ = store::take_pending_update();
             store::log(&format!("update failed: {e}"));
             notify("Could not install the update", &e);
         }
+    }
+}
+
+/// After an update, the installer starts Organizer again: say whether it worked.
+fn report_finished_update() {
+    let Some(tag) = store::take_pending_update() else { return };
+    let installed = update::parse_tag(&tag).is_some_and(|wanted| update::current() >= wanted);
+    if installed {
+        store::log(&format!("updated to {tag}"));
+        notify("Organizer was updated", &format!("You now have {}.", update::label()));
+    } else {
+        store::log(&format!("the update to {tag} did not finish, still on {}", update::label()));
+        notify(
+            "The update did not finish",
+            &format!("You still have {}. Use Check for updates in the tray menu to try again.", update::label()),
+        );
     }
 }
 
