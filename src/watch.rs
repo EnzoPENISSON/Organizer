@@ -55,7 +55,14 @@ thread_local! {
     static SAFETY: Cell<usize> = const { Cell::new(0) };
     /// When the drag under way started, to cap how long it may hold a freeze.
     static DRAG_STARTED: Cell<u32> = const { Cell::new(0) };
+    /// The hook was kept through a foreground change during a press. See `set_hook`.
+    static RECHECK_PENDING: Cell<bool> = const { Cell::new(false) };
 }
+
+/// The hook thread, which owns the hook. See `WM_RECHECK`.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Posted to the hook thread to decide again whether the hook should exist.
+const WM_RECHECK: u32 = WM_APP + 1;
 
 /// Explorer pulls the icons of rolled-up boxes, which it sees as off the desktop, back
 /// onto it when a drag starts or ends. To keep that from ever being seen, drawing of the
@@ -192,9 +199,14 @@ pub fn start(notify: HWND, msg: u32, release_msg: u32, drag_msg: u32, veil_msg: 
         // Out-of-context events arrive as messages to this thread, in the loop below.
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetWinEventHook(EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART, None, Some(on_capture), 0, 0, WINEVENT_OUTOFCONTEXT);
+        HOOK_THREAD.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
         update_hook(GetForegroundWindow(), false);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_RECHECK {
+                update_hook(GetForegroundWindow(), false);
+                continue;
+            }
             DispatchMessageW(&msg);
         }
     });
@@ -212,8 +224,25 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _:
 /// when the button is released, so waiting for that would miss the whole drag, and with it
 /// the freeze that keeps rolled-up boxes' icons out of sight on the drop.
 unsafe extern "system" fn on_capture(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
-    if !hwnd.is_invalid() && is_desktop(unsafe { GetAncestor(hwnd, GA_ROOT) }) {
-        set_hook(true, true);
+    if hwnd.is_invalid() || !is_desktop(unsafe { GetAncestor(hwnd, GA_ROOT) }) {
+        return;
+    }
+    let late = HOOK.with(|h| h.get().is_none());
+    set_hook(true, true);
+    // The hook came only now, after the press: by the time it could tell a drag from a
+    // click, Explorer may already have started dragging and pulled the icons back. So
+    // treat the press as a drag at once. For a mere click this costs one unseen screenshot.
+    let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+    if late && held && FREEZE_LIST.load(Ordering::Relaxed) != 0 {
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        PRESS.with(|p| p.set(Some((cursor, true))));
+        set_dragging(true);
+        freeze();
+        unsafe {
+            let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+            let _ = PostMessageW(Some(target), DRAG_MESSAGE.load(Ordering::Relaxed), WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -223,6 +252,14 @@ fn update_hook(foreground: HWND, from_event: bool) {
 }
 
 fn set_hook(want: bool, from_event: bool) {
+    // A press on the desktop is followed to its release, even if Windows changes the
+    // foreground window meanwhile: losing the hook mid-drag lifted the freeze before the
+    // drop. The release asks for this check again (`WM_RECHECK`).
+    let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+    if !want && held && PRESS.with(|p| p.get()).is_some() {
+        RECHECK_PENDING.with(|r| r.set(true));
+        return;
+    }
     HOOK.with(|hook| unsafe {
         match (want, hook.get()) {
             (true, None) => {
@@ -287,6 +324,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     set_dragging(false);
                 }
                 post(&RELEASE_MESSAGE, dragged as usize);
+                // The foreground changed during the press: decide about the hook now.
+                // Posted, since a hook procedure must not remove its own hook.
+                if RECHECK_PENDING.with(|r| r.take()) {
+                    let _ = unsafe { PostThreadMessageW(HOOK_THREAD.load(Ordering::Relaxed), WM_RECHECK, WPARAM(0), LPARAM(0)) };
+                }
             }
             _ => {}
         }
